@@ -22,7 +22,7 @@
     "@types/node": "^22.14.1",
     "ts-node": "^10.9.2",
     "typescript": "^5.8.3",
-    "signalk-server": "^2.13.5"
+    "signalk-server": "^2.25.0"
   },
   "dependencies": {
     "@signalk/server-api": "^2.6.1"

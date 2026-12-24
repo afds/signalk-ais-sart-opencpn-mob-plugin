@@ -1,23 +1,92 @@
 name: Publish Package to npm registry
+
+# Publishes on a GitHub release. "Run workflow" (workflow_dispatch) does a dry run only:
+# same build/pack/publish path, but nothing is uploaded to npm.
 on:
   release:
     types: [published]
+  workflow_dispatch:
+
+# Least privilege by default; each job below asks only for what it needs.
+permissions: {}
+
+env:
+  NODE_VERSION: "26"
+
 jobs:
+  # Job 1: runs all dependency code (npm ci, build, tests). Read-only, no credentials kept.
   build:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set version from release tag
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          VERSION="${TAG#v}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "Bad release tag: $TAG"; exit 1; }
+          npm version "$VERSION" --no-git-tag-version --ignore-scripts
+
+      - run: npm ci
+      # No test script in this repo; the TypeScript build is the check.
+      - run: npm run build-ts
+
+      - name: Pack tarball
+        id: pack
+        run: |
+          mkdir dist-pack
+          npm pack --ignore-scripts --pack-destination dist-pack
+          echo "file=$(ls dist-pack)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-tarball
+          path: dist-pack/*.tgz
+          if-no-files-found: error
+
+    outputs:
+      tarball: ${{ steps.pack.outputs.file }}
+
+  # Job 2: publishes the exact tarball built above. Only OIDC (id-token) permission,
+  # no repo access, and no dependency or lifecycle scripts are run here.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      # Setup .npmrc file to publish to npm
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "18.x"
-          registry-url: "https://registry.npmjs.org"
-      - name: Bump version
-        run: npm --no-git-tag-version version from-git
-      - run: npm ci
-      - run: npm publish --provenance --access public
+          node-version: ${{ env.NODE_VERSION }}
+          registry-url: https://registry.npmjs.org
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-tarball
+          path: dist-pack
+
+      - name: Check npm supports trusted publishing (>= 11.5.1)
+        run: |
+          V=$(npm --version); echo "npm $V"
+          [ "$(printf '%s\n' 11.5.1 "$V" | sort -V | head -1)" = "11.5.1" ] || { echo "npm too old for trusted publishing"; exit 1; }
+
+      - name: Publish
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          IS_RELEASE: ${{ github.event_name == 'release' }}
+        run: |
+          if [ "$IS_RELEASE" = "true" ]; then
+            npm publish "./dist-pack/$TARBALL" --provenance --access public --ignore-scripts
+          else
+            npm publish "./dist-pack/$TARBALL" --dry-run --access public --ignore-scripts
+          fi
